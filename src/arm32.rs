@@ -96,6 +96,51 @@ pub(crate) fn a32_apcs_prologue(bytes: &[u8], with_pc: bool) -> bool {
 /// next instruction.
 pub(crate) const A32_NOP: u32 = 0xe320_f000;
 
+/// The GOT slot an ARM32 ELF PLT entry at `address` jumps through:
+/// `add/sub ip, pc, #hi; add/sub ip, ip, #mid; ldr pc, [ip, #+/-lo][!]`,
+/// as GNU ld, gold (12 bytes) and lld (16 bytes with a trailing trap word)
+/// emit it.
+pub(crate) fn plt_entry_slot(address: u64, bytes: &[u8]) -> Option<u64> {
+    if address & 3 != 0 || bytes.len() < 12 {
+        return None;
+    }
+    let pc = u32::try_from(address).ok()?;
+    let w0 = u32::from_le_bytes(bytes[0..4].try_into().ok()?);
+    let w1 = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
+    let w2 = u32::from_le_bytes(bytes[8..12].try_into().ok()?);
+
+    let apply_dp_imm = |base: u32, word: u32, expected_rn_rd: u32| -> Option<u32> {
+        if word & 0xfe1f_f000 != (0xe200_0000 | (expected_rn_rd << 12)) {
+            return None;
+        }
+        let op = (word >> 21) & 0xf;
+        let imm8 = word & 0xff;
+        let rot = ((word >> 8) & 0xf) * 2;
+        let val = imm8.rotate_right(rot);
+        match op {
+            0b0100 => Some(base.wrapping_add(val)),
+            0b0010 => Some(base.wrapping_sub(val)),
+            _ => None,
+        }
+    };
+
+    // Word 0: add/sub ip (r12), pc (r15), #imm0
+    let ip = apply_dp_imm(pc.wrapping_add(8), w0, 0xfc)?;
+    // Word 1: add/sub ip (r12), ip (r12), #imm1
+    let ip = apply_dp_imm(ip, w1, 0xcc)?;
+    // Word 2: ldr pc, [ip, #+/-imm12][!]
+    if w2 & 0xff5f_f000 != 0xe51c_f000 {
+        return None;
+    }
+    let imm12 = w2 & 0xfff;
+    let slot = if w2 & (1 << 23) != 0 {
+        ip.wrapping_add(imm12)
+    } else {
+        ip.wrapping_sub(imm12)
+    };
+    Some(u64::from(slot))
+}
+
 /// A load of the frame of the ARM Procedure Call Standard (APCS,
 /// `-mapcs-frame`: the Linux kernel built with frame pointers).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1893,5 +1938,32 @@ mod tests {
         assert!(a32_apcs_prologue(&code(&late), true));
         assert!(!a32_apcs_prologue(&code(&[0xe92d_d800])[..3], false));
         assert!(!a32_apcs_prologue(&[], false));
+    }
+
+    #[test]
+    fn plt_entry_slot_decodes_arm32_stubs() {
+        let code = |words: &[u32]| -> Vec<u8> {
+            words.iter().flat_map(|word| word.to_le_bytes()).collect()
+        };
+        // GNU gold 12-byte PLT stub at 0xf84 -> GOT slot 0xdf00:
+        // add ip, pc, #0, #12 ; add ip, ip, #0xc000 ; ldr pc, [ip, #0xf74]!
+        let gold = code(&[0xe28f_c600, 0xe28c_ca0c, 0xe5bc_ff74]);
+        assert_eq!(plt_entry_slot(0xf84, &gold), Some(0xdf00));
+        // lld 16-byte PLT stub at 0x1550 -> GOT slot 0x2658 (trailing trap word).
+        let lld = code(&[0xe28f_c600, 0xe28c_ca01, 0xe5bc_f100, 0xd4d4_d4d4]);
+        assert_eq!(plt_entry_slot(0x1550, &lld), Some(0x2658));
+        // Non-writeback ldr pc, [ip, #0x100] (W=0).
+        let no_wb = code(&[0xe28f_c600, 0xe28c_ca01, 0xe59c_f100]);
+        assert_eq!(plt_entry_slot(0x1550, &no_wb), Some(0x2658));
+        // Negative offset via sub + U=0: (0x3000 + 8) - 0x1000 - 0x10 = 0x1ff8.
+        let neg = code(&[0xe28f_c600, 0xe24c_ca01, 0xe53c_f010]);
+        assert_eq!(plt_entry_slot(0x3000, &neg), Some(0x1ff8));
+        // Reject unaligned address, short slice, wrong register, or non-PLT.
+        assert_eq!(plt_entry_slot(0xf86, &gold), None);
+        assert_eq!(plt_entry_slot(0xf84, &gold[..8]), None);
+        let wrong_rd = code(&[0xe28f_b600, 0xe28c_ca0c, 0xe5bc_ff74]);
+        assert_eq!(plt_entry_slot(0xf84, &wrong_rd), None);
+        let non_plt = code(&[0xe1a0_0000, 0xe1a0_0000, 0xe12f_ff1e]);
+        assert_eq!(plt_entry_slot(0xf84, &non_plt), None);
     }
 }

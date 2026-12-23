@@ -1858,8 +1858,11 @@ fn thunk_slot(isa: InstructionSet, address: u64, bytes: &[u8]) -> Option<u64> {
         InstructionSet::Riscv(crate::riscv::Xlen::Rv64) => {
             crate::riscv::plt_entry_slot(address, bytes)
         }
-        InstructionSet::Arm32(_)
-        | InstructionSet::MipsI
+        // An ARM32 ELF PLT entry (A32 instructions even when the image's entry
+        // is Thumb): `add/sub ip, pc, #hi`, `add/sub ip, ip, #mid`,
+        // `ldr pc, [ip, #+/-lo][!]`.
+        InstructionSet::Arm32(_) => crate::arm32::plt_entry_slot(address, bytes),
+        InstructionSet::MipsI
         | InstructionSet::R5900
         | InstructionSet::Cell(_)
         | InstructionSet::Riscv(_)
@@ -2430,7 +2433,12 @@ fn build_index(
     {
         let named: std::collections::HashSet<u64> = names
             .iter()
-            .filter(|name| name.kind == NameKind::Function)
+            .filter(|name| {
+                name.kind == NameKind::Function
+                    && !(image.info.format == "elf"
+                        && image.info.architecture == "arm"
+                        && crate::elf_rel::is_arm_mapping_name(&name.name))
+            })
             .map(|name| name.address)
             .collect();
         let mut window = CodeWindow::new(image);
@@ -4169,6 +4177,18 @@ mod tests {
         let mut other = entry;
         other[5] = 0x3f;
         assert_eq!(thunk_slot(rv64, 0x1990, &other), None);
+    }
+
+    #[test]
+    fn arm32_plt_entries_name_their_slot() {
+        // add ip, pc, #0, #12 ; add ip, ip, #0x1000 ; ldr pc, [ip, #0x100]! ; .word 0xd4d4d4d4
+        let words: [u32; 4] = [0xe28f_c600, 0xe28c_ca01, 0xe5bc_f100, 0xd4d4_d4d4];
+        let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        for mode in [crate::arm32::ArmMode::Arm, crate::arm32::ArmMode::Thumb] {
+            let isa = InstructionSet::Arm32(mode);
+            assert_eq!(thunk_slot(isa, 0x1550, &bytes), Some(0x2658));
+            assert_eq!(thunk_slot(isa, 0x1550, &bytes[..8]), None);
+        }
     }
 
     #[test]

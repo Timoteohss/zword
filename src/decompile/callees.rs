@@ -6474,6 +6474,7 @@ impl Builder {
         };
         let x86 = image.info.architecture == "x86_64";
         let arm = crate::aarch64::is_aarch64(&image.info.architecture);
+        let arm32 = image.info.architecture == "arm";
         let riscv = image.info.architecture == crate::riscv::RV64_ARCHITECTURE;
         let mut scanned = 0_usize;
         let mut found: Vec<(u64, u64)> = Vec::new();
@@ -6496,6 +6497,12 @@ impl Builder {
                         found.extend(x86_stub_entries(base, bytes));
                     } else if arm {
                         found.extend(aarch64_stub_entries(base, bytes));
+                    } else if arm32 {
+                        found.extend((0..bytes.len()).step_by(4).filter_map(|offset| {
+                            let here = base + offset as u64;
+                            crate::arm32::plt_entry_slot(here, &bytes[offset..])
+                                .map(|slot| (here, slot))
+                        }));
                     } else if riscv {
                         found.extend((0..bytes.len()).step_by(4).filter_map(|offset| {
                             let here = base + offset as u64;
